@@ -72,6 +72,12 @@ class ClaimFreeLicenseView(views.APIView):
             }
         )
 
+        if not created and license_obj.status == 'revoked':
+            return Response(
+                {'error': 'Ushbu litsenziya administrator tomonidan bekor qilingan.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         if not created and license_obj.status != 'active':
             license_obj.status = 'active'
             license_obj.save(update_fields=['status', 'updated_at'])
@@ -105,10 +111,19 @@ class BindHwidView(views.APIView):
         if request.user.is_admin:
             return Response({'success': True, 'message': 'Admin VIP ruxsati.'})
 
+        raw_game_id = str(game_id)
+        edition = (request.data.get('edition') or '').strip().lower()
+        if raw_game_id.endswith('__dub'):
+            raw_game_id = raw_game_id[:-5]
+            edition = 'dubbing'
+        elif edition not in ('subtitle', 'dubbing'):
+            edition = 'subtitle'
+
         with transaction.atomic():
             license_obj = License.objects.select_for_update().filter(
-                Q(game_id=game_id) | Q(game__slug=game_id),
+                Q(game_id=raw_game_id) | Q(game__slug=raw_game_id),
                 user=request.user,
+                edition=edition,
                 status='active',
             ).first()
 
@@ -168,17 +183,26 @@ class GameLicenseStatsView(views.APIView):
 # Device Session (6-digit Pairing Code) for Web <-> Launcher
 class CreateDeviceSessionView(views.APIView):
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'device_create'
 
     def post(self, request):
         device_id = request.data.get('deviceId', '')
         device_name = request.data.get('deviceName', '')
         hwid = request.data.get('hwid', '')
 
+        # Prune expired sessions to avoid PK exhaustion and table bloat
+        DeviceSession.objects.filter(expires_at__lt=timezone.now()).delete()
+
         # Generate unique 6-digit code
-        for _ in range(10):
-            code = f"{secrets.randbelow(900000) + 100000}"
-            if not DeviceSession.objects.filter(session_id=code, status='pending').exists():
+        code = None
+        for _ in range(15):
+            candidate = f"{secrets.randbelow(900000) + 100000}"
+            if not DeviceSession.objects.filter(session_id=candidate).exists():
+                code = candidate
                 break
+
+        if not code:
+            return Response({'error': 'Kod yaratishda xatolik, qayta urinib ko‘ring.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         session = DeviceSession.objects.create(
             session_id=code,
@@ -200,6 +224,7 @@ class CreateDeviceSessionView(views.APIView):
 
 class ApproveDeviceSessionView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = 'device_approve'
 
     def post(self, request):
         code = request.data.get('code') or request.data.get('sessionId')

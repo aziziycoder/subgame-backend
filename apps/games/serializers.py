@@ -1,5 +1,13 @@
+from django.conf import settings
 from rest_framework import serializers
 from .models import Game, Slider, SubtitleVariant
+
+
+def _build_protected_download_url(game_slug: str, edition: str, variant_key: str = '') -> str:
+    base = f"{settings.PUBLIC_API_URL.rstrip('/')}/api/v1/games/{game_slug}/download/?edition={edition}"
+    if variant_key:
+        base += f"&variant={variant_key}"
+    return base
 
 
 class SubtitleVariantSerializer(serializers.ModelSerializer):
@@ -27,6 +35,7 @@ class SubtitleVariantSerializer(serializers.ModelSerializer):
 
 class GameSerializer(serializers.ModelSerializer):
     isPaid = serializers.BooleanField(source='is_paid', read_only=True)
+    isDubbingPaid = serializers.BooleanField(source='is_dubbing_paid', read_only=True)
     # Images may be site-relative paths, so they are not validated as absolute URLs.
     cover = serializers.CharField(max_length=1000, required=False, allow_blank=True)
     cardImage = serializers.CharField(source='card_image', required=False, allow_blank=True)
@@ -78,7 +87,7 @@ class GameSerializer(serializers.ModelSerializer):
             'gameplayVideoUrl', 'torrentUrl', 'screenshots',
             'shortDescription', 'fullDescription', 'releaseYear',
             'developer', 'publisher', 'genres', 'platforms',
-            'officialStoreLinks', 'price', 'priceNote', 'isPaid',
+            'officialStoreLinks', 'price', 'priceNote', 'isPaid', 'isDubbingPaid',
             'subtitleStatus', 'subtitleLanguage', 'subtitleVersion',
             'subtitleLastUpdated', 'subtitleCompatibility', 'subtitleFormat',
             'subtitleSize', 'subtitleDownloadUrl', 'subtitlePrice',
@@ -91,6 +100,49 @@ class GameSerializer(serializers.ModelSerializer):
             'targetRelativeDir', 'keyPrefix', 'variants', 'createdAt', 'updatedAt'
         ]
         extra_kwargs = {'price': {'required': False, 'allow_blank': True}}
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+
+        # Admin management views receive raw stored URLs so edits preserve them.
+        if self.context.get('include_all_downloads', False):
+            return data
+
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        is_admin = bool(user and user.is_authenticated and getattr(user, 'is_admin', False))
+        licensed_editions = self.context.get('licensed_editions', set())
+
+        can_download_subtitle = (
+            is_admin
+            or (not instance.is_paid)
+            or ((instance.id, 'subtitle') in licensed_editions)
+        )
+        can_download_dubbing = (
+            is_admin
+            or (not instance.is_dubbing_paid)
+            or ((instance.id, 'dubbing') in licensed_editions)
+        )
+
+        if not can_download_subtitle:
+            data['subtitleDownloadUrl'] = ''
+            for variant in data.get('variants') or []:
+                variant['subtitleDownloadUrl'] = ''
+        else:
+            if (data.get('subtitleDownloadUrl') or '').startswith('protected://'):
+                data['subtitleDownloadUrl'] = _build_protected_download_url(instance.slug, 'subtitle')
+            for variant in data.get('variants') or []:
+                if (variant.get('subtitleDownloadUrl') or '').startswith('protected://'):
+                    variant['subtitleDownloadUrl'] = _build_protected_download_url(
+                        instance.slug, 'subtitle', variant.get('key', '')
+                    )
+
+        if not can_download_dubbing:
+            data['dubbingDownloadUrl'] = ''
+        elif (data.get('dubbingDownloadUrl') or '').startswith('protected://'):
+            data['dubbingDownloadUrl'] = _build_protected_download_url(instance.slug, 'dubbing')
+
+        return data
 
     def _sync_variants(self, game, variants_data):
         keep_keys = []

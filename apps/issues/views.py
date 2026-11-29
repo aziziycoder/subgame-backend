@@ -17,11 +17,13 @@ VALID_STATUSES = {value for value, _ in TranslationRequest.STATUS_CHOICES}
 class IssueCreateView(generics.CreateAPIView):
     serializer_class = IssueSerializer
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'feedback'
 
 
 class SuggestionCreateView(generics.CreateAPIView):
     serializer_class = GameSuggestionSerializer
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'feedback'
 
 
 def site_games_by_steam_id():
@@ -124,6 +126,7 @@ class SteamGameSearchView(views.APIView):
     """Steam search, with each result marked as already on the site, already requested, or new."""
 
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'steam_search'
 
     def get(self, request):
         query = request.query_params.get('q', '').strip()

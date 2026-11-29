@@ -1,7 +1,9 @@
 import hashlib
+import hmac
 import secrets
 import string
 import urllib.parse
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -127,10 +129,10 @@ class ClickWebhookView(views.APIView):
         click_paydoc_id = str(data.get('click_paydoc_id', ''))
         merchant_trans_id = str(data.get('merchant_trans_id', ''))
         try:
-            amount = float(data.get('amount', 0))
+            amount = Decimal(str(data.get('amount', '')))
             action = int(data.get('action', -1))
             error = int(data.get('error', 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, InvalidOperation):
             return Response({'error': -8, 'error_note': 'Error in request from click'}, status=status.HTTP_200_OK)
         if action == -1:
             if request.path.rstrip('/').endswith('prepare'):
@@ -142,9 +144,10 @@ class ClickWebhookView(views.APIView):
         sign_string = str(data.get('sign_string', '')).lower()
         merchant_prepare_id = str(data.get('merchant_prepare_id', ''))
 
-        # 1. Signature Verification
+        # 1. Service ID & Signature Verification
         secret = settings.CLICK_SECRET_KEY
-        if not secret:
+        configured_service_id = str(settings.CLICK_SERVICE_ID or '').strip()
+        if not secret or (configured_service_id and service_id != configured_service_id):
             return Response({'error': -1, 'error_note': 'SIGN CHECK FAILED!'}, status=status.HTTP_200_OK)
 
         raw_amt_str = str(data.get('amount', ''))
@@ -157,64 +160,64 @@ class ClickWebhookView(views.APIView):
                 f"{click_trans_id}{service_id}{secret}{merchant_trans_id}{merchant_prepare_id}{raw_amt_str}{action}{sign_time}".encode('utf-8')
             ).hexdigest().lower()
 
-        if sign_string != expected_sign:
+        if not hmac.compare_digest(sign_string, expected_sign):
             return Response({'error': -1, 'error_note': 'SIGN CHECK FAILED!'}, status=status.HTTP_200_OK)
 
-        # 2. Find Order. Matching is exact, so an altered id fails at Prepare, before any money moves.
-        order = Order.objects.filter(order_id=merchant_trans_id).first()
+        # 2. Find Order inside an atomic row lock to prevent concurrent Prepare/Complete races.
+        with transaction.atomic():
+            order = Order.objects.select_for_update().filter(order_id=merchant_trans_id).first()
 
-        if not order:
-            return Response({'error': -5, 'error_note': 'User or Order does not exist'}, status=status.HTTP_200_OK)
+            if not order:
+                return Response({'error': -5, 'error_note': 'User or Order does not exist'}, status=status.HTTP_200_OK)
 
-        if int(amount) != order.amount:
-            return Response({'error': -2, 'error_note': 'Incorrect parameter amount'}, status=status.HTTP_200_OK)
+            if amount != Decimal(order.amount):
+                return Response({'error': -2, 'error_note': 'Incorrect parameter amount'}, status=status.HTTP_200_OK)
 
-        # 3. Action 0: PREPARE
-        if action == 0:
-            if order.status == 'paid':
-                return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
-
-            order.status = 'prepared'
-            order.click_trans_id = click_trans_id
-            order.click_paydoc_id = click_paydoc_id
-            order.click_prepare_id = order.click_prepare_id or secrets.randbelow(MAX_CLICK_INT) + 1
-            order.save(update_fields=['status', 'click_trans_id', 'click_paydoc_id', 'click_prepare_id', 'updated_at'])
-
-            return Response({
-                'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
-                'merchant_trans_id': merchant_trans_id,
-                'merchant_prepare_id': order.click_prepare_id,
-                'error': 0,
-                'error_note': 'Success'
-            }, status=status.HTTP_200_OK)
-
-        # 4. Action 1: COMPLETE
-        if action == 1:
-            if order.status == 'paid':
-                # A retry of the completed transaction must not fail; anything else is a second payment.
-                if order.click_trans_id != click_trans_id:
+            # 3. Action 0: PREPARE
+            if action == 0:
+                if order.status == 'paid':
                     return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
+
+                order.status = 'prepared'
+                order.click_trans_id = click_trans_id
+                order.click_paydoc_id = click_paydoc_id
+                order.click_prepare_id = order.click_prepare_id or secrets.randbelow(MAX_CLICK_INT) + 1
+                order.save(update_fields=['status', 'click_trans_id', 'click_paydoc_id', 'click_prepare_id', 'updated_at'])
+
                 return Response({
                     'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
                     'merchant_trans_id': merchant_trans_id,
-                    'merchant_confirm_id': order.click_prepare_id,
+                    'merchant_prepare_id': order.click_prepare_id,
                     'error': 0,
                     'error_note': 'Success'
                 }, status=status.HTTP_200_OK)
 
-            if str(order.click_prepare_id) != merchant_prepare_id:
-                return Response({'error': -6, 'error_note': 'Transaction does not exist'}, status=status.HTTP_200_OK)
+            # 4. Action 1: COMPLETE
+            if action == 1:
+                if order.status == 'paid':
+                    # A retry of the completed transaction must not fail; anything else is a second payment.
+                    if order.click_trans_id != click_trans_id:
+                        return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
+                    return Response({
+                        'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
+                        'merchant_trans_id': merchant_trans_id,
+                        'merchant_confirm_id': order.click_prepare_id,
+                        'error': 0,
+                        'error_note': 'Success'
+                    }, status=status.HTTP_200_OK)
 
-            if order.status == 'cancelled':
-                return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+                if str(order.click_prepare_id) != merchant_prepare_id:
+                    return Response({'error': -6, 'error_note': 'Transaction does not exist'}, status=status.HTTP_200_OK)
 
-            if error < 0:
-                order.status = 'cancelled'
-                order.error_note = error_note
-                order.save(update_fields=['status', 'error_note', 'updated_at'])
-                return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+                if order.status == 'cancelled':
+                    return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
 
-            with transaction.atomic():
+                if error < 0:
+                    order.status = 'cancelled'
+                    order.error_note = error_note
+                    order.save(update_fields=['status', 'error_note', 'updated_at'])
+                    return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+
                 order.status = 'paid'
                 order.paid_amount = int(amount)
                 order.click_trans_id = click_trans_id
@@ -249,12 +252,12 @@ class ClickWebhookView(views.APIView):
                         }
                     )
 
-            return Response({
-                'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
-                'merchant_trans_id': merchant_trans_id,
-                'merchant_confirm_id': order.click_prepare_id,
-                'error': 0,
-                'error_note': 'Success'
-            }, status=status.HTTP_200_OK)
+                return Response({
+                    'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
+                    'merchant_trans_id': merchant_trans_id,
+                    'merchant_confirm_id': order.click_prepare_id,
+                    'error': 0,
+                    'error_note': 'Success'
+                }, status=status.HTTP_200_OK)
 
         return Response({'error': -3, 'error_note': 'Action not found'}, status=status.HTTP_200_OK)
