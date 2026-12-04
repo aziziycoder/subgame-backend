@@ -7,7 +7,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.games.models import Game
 from apps.licenses.models import License
 from apps.users.models import User
-from .models import Order
+from .models import Order, Gift
 
 SECRET = 'test-secret'
 ORDER_ID = 'uid__stray'
@@ -299,3 +299,130 @@ class FixImportedOrdersTests(TestCase):
     def test_prepared_orders_need_their_own_flag(self):
         self.run_command('--apply', '--include-prepared')
         self.assertEqual(Order.objects.get(order_id='uid__rdr').status, 'prepared')
+
+
+@override_settings(CLICK_SECRET_KEY=SECRET, CLICK_SERVICE_ID='2', CLICK_MERCHANT_ID='10')
+class GiftFlowTests(APITestCase):
+    def setUp(self):
+        self.sender = User.objects.create_user(email='sender@example.com', id='sender-1', display_name='Azizbek')
+        self.recipient = User.objects.create_user(email='friend@example.com', id='friend-1', display_name='Dilshod')
+        self.other = User.objects.create_user(email='other@example.com', id='other-1', display_name='Sardor')
+        self.game = Game.objects.create(
+            id='stray',
+            slug='stray',
+            title='Stray',
+            cover='https://x/y.jpg',
+            subtitle_price='15 000 so‘m',
+        )
+
+    def _auth(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+
+    def _complete_click_order(self, order_id, amount='15000', trans_id='999'):
+        Order.objects.filter(order_id=order_id).update(click_prepare_id=PREPARE_ID, status='prepared')
+        sign = hashlib.md5(f"{trans_id}2{SECRET}{order_id}{PREPARE_ID}{amount}1t".encode('utf-8')).hexdigest()
+        return self.client.post('/api/v1/payments/click/complete/', {
+            'click_trans_id': trans_id,
+            'service_id': '2',
+            'click_paydoc_id': '33',
+            'merchant_trans_id': order_id,
+            'merchant_prepare_id': PREPARE_ID,
+            'amount': amount,
+            'action': 1,
+            'error': 0,
+            'error_note': '',
+            'sign_time': 't',
+            'sign_string': sign,
+        }, format='json')
+
+    def test_sender_can_buy_gift_even_when_already_owning_game_and_recipient_claims_it(self):
+        # Sender already owns the game
+        License.objects.create(
+            id=f'{self.sender.id}_{self.game.id}',
+            user=self.sender,
+            game=self.game,
+            edition='subtitle',
+            user_email=self.sender.email,
+            game_title=self.game.title,
+            game_slug=self.game.slug,
+            status='active',
+        )
+
+        # 1. Create gift order
+        self._auth(self.sender)
+        create_res = self.client.post('/api/v1/payments/order/create/', {
+            'gameId': 'stray',
+            'edition': 'subtitle',
+            'isGift': True,
+            'giftRecipientName': 'Dilshod',
+            'giftMessage': 'Tug‘ilgan kuning bilan!',
+        }, format='json')
+        self.assertEqual(create_res.status_code, 200)
+        order_id = create_res.data['orderId']
+        self.assertIn('/gifts%3Fpayment%3Dsuccess', create_res.data['clickUrl'])
+
+        # 2. Complete Click payment -> creates Gift voucher, does NOT duplicate buyer's license
+        self.client.credentials()
+        webhook_res = self._complete_click_order(order_id)
+        self.assertEqual(webhook_res.data['error'], 0)
+        gift = Gift.objects.get(order_id=order_id)
+        self.assertEqual(gift.status, 'active')
+        self.assertTrue(gift.code.startswith('SG-'))
+        self.assertEqual(gift.recipient_name, 'Dilshod')
+        self.assertEqual(gift.message, 'Tug‘ilgan kuning bilan!')
+
+        # 3. Sender sees gift in /gifts/my/
+        self._auth(self.sender)
+        my_gifts = self.client.get('/api/v1/payments/gifts/my/')
+        self.assertEqual(my_gifts.status_code, 200)
+        self.assertEqual(len(my_gifts.data), 1)
+        self.assertEqual(my_gifts.data[0]['code'], gift.code)
+
+        # 4. Public preview hides emails
+        self.client.credentials()
+        preview = self.client.get(f'/api/v1/payments/gifts/{gift.code.lower()}/')
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.data['senderName'], 'Azizbek')
+        self.assertNotIn('senderEmail', preview.data)
+
+        # 5. Recipient claims the gift
+        self._auth(self.recipient)
+        claim_res = self.client.post(f'/api/v1/payments/gifts/{gift.code}/claim/')
+        self.assertEqual(claim_res.status_code, 200)
+        self.assertTrue(claim_res.data['success'])
+        self.assertTrue(License.objects.filter(user=self.recipient, game=self.game, edition='subtitle', status='active').exists())
+        gift.refresh_from_db()
+        self.assertEqual(gift.status, 'claimed')
+        self.assertEqual(gift.claimed_by_id, self.recipient.id)
+
+        # 6. Another user cannot claim an already-claimed gift
+        self._auth(self.other)
+        second_claim = self.client.post(f'/api/v1/payments/gifts/{gift.code}/claim/')
+        self.assertEqual(second_claim.status_code, 409)
+
+    def test_gift_remains_active_if_claimant_already_owns_game(self):
+        self._auth(self.sender)
+        order_id = self.client.post('/api/v1/payments/order/create/', {
+            'gameId': 'stray', 'isGift': True,
+        }, format='json').data['orderId']
+        self.client.credentials()
+        self._complete_click_order(order_id, trans_id='1001')
+        gift = Gift.objects.get(order_id=order_id)
+
+        License.objects.create(
+            id=f'{self.recipient.id}_{self.game.id}',
+            user=self.recipient,
+            game=self.game,
+            edition='subtitle',
+            user_email=self.recipient.email,
+            game_title=self.game.title,
+            game_slug=self.game.slug,
+            status='active',
+        )
+
+        self._auth(self.recipient)
+        res = self.client.post(f'/api/v1/payments/gifts/{gift.code}/claim/')
+        self.assertEqual(res.status_code, 409)
+        gift.refresh_from_db()
+        self.assertEqual(gift.status, 'active')

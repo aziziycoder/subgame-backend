@@ -12,12 +12,24 @@ from rest_framework.response import Response
 
 from apps.games.models import Game
 from apps.licenses.models import License
-from .models import Order
-from .serializers import OrderSerializer
+from .models import Order, Gift
+from .serializers import OrderSerializer, GiftSerializer, PublicGiftSerializer
 
 ORDER_ID_ALPHABET = string.ascii_uppercase + string.digits
 ORDER_ID_LENGTH = 20
+GIFT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 MAX_CLICK_INT = 2_147_483_647
+
+
+def generate_gift_code():
+    """Human-readable unique gift code like SG-8K4M-9P2X (~1.1 trillion combinations)."""
+    for _ in range(10):
+        part1 = ''.join(secrets.choice(GIFT_CODE_ALPHABET) for _ in range(4))
+        part2 = ''.join(secrets.choice(GIFT_CODE_ALPHABET) for _ in range(4))
+        code = f"SG-{part1}-{part2}"
+        if not Gift.objects.filter(code=code).exists():
+            return code
+    return f"SG-{secrets.token_hex(4).upper()}"
 
 
 def click_price(game, edition='subtitle'):
@@ -47,6 +59,10 @@ class CreateOrderView(views.APIView):
     def post(self, request):
         raw_game_id = request.data.get('gameId') or request.data.get('gameSlug')
         req_edition = request.data.get('edition')
+        is_gift = bool(request.data.get('isGift', False))
+        gift_recipient_name = str(request.data.get('giftRecipientName') or '').strip()[:100]
+        gift_message = str(request.data.get('giftMessage') or '').strip()[:300]
+
         edition = 'dubbing' if (req_edition == 'dubbing' or str(raw_game_id).endswith('__dub')) else 'subtitle'
         lookup_id = str(raw_game_id)[:-5] if str(raw_game_id).endswith('__dub') else str(raw_game_id)
         target_user = request.user
@@ -58,7 +74,7 @@ class CreateOrderView(views.APIView):
         if not settings.CLICK_SERVICE_ID or not settings.CLICK_MERCHANT_ID:
             return Response({'error': 'Click to‘lovi hozircha sozlanmagan.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        if License.objects.filter(user=target_user, game=game, edition=edition, status='active').exists():
+        if not is_gift and License.objects.filter(user=target_user, game=game, edition=edition, status='active').exists():
             return Response({'error': 'Bu paket uchun sizda faol litsenziya bor.'}, status=status.HTTP_409_CONFLICT)
 
         # The price always comes from the game record, never from the client.
@@ -66,11 +82,17 @@ class CreateOrderView(views.APIView):
         if amount is None:
             return Response({'error': 'Bu paket bepul, to‘lov talab qilinmaydi.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Retrying a checkout keeps its unpaid order. Orders in the old {user}__{slug} format are left alone.
-        existing_order = Order.objects.filter(user=target_user, game=game, edition=edition).exclude(status='paid').exclude(
-            order_id__contains='__'
-        ).order_by('-created_at').first()
-        order_id = existing_order.order_id if existing_order else generate_order_id()
+        # Gift orders always get a fresh order_id so a user can buy multiple gifts for the same game.
+        if is_gift:
+            order_id = generate_order_id()
+        else:
+            # Retrying a checkout keeps its unpaid order. Orders in the old {user}__{slug} format are left alone.
+            existing_order = Order.objects.filter(
+                user=target_user, game=game, edition=edition, is_gift=False
+            ).exclude(status='paid').exclude(
+                order_id__contains='__'
+            ).order_by('-created_at').first()
+            order_id = existing_order.order_id if existing_order else generate_order_id()
 
         order, _ = Order.objects.update_or_create(
             order_id=order_id,
@@ -84,11 +106,17 @@ class CreateOrderView(views.APIView):
                 'amount': amount,
                 'currency': 'UZS',
                 'status': 'pending',
-                'payment_provider': 'click'
+                'payment_provider': 'click',
+                'is_gift': is_gift,
+                'gift_recipient_name': gift_recipient_name if is_gift else '',
+                'gift_message': gift_message if is_gift else '',
             }
         )
 
-        return_url = f"https://subgame.uz/games/{game.slug}?payment=success&orderId={order_id}"
+        if is_gift:
+            return_url = f"https://subgame.uz/gifts?payment=success&orderId={order_id}"
+        else:
+            return_url = f"https://subgame.uz/games/{game.slug}?payment=success&orderId={order_id}"
         click_url = (
             f"https://my.click.uz/services/pay?"
             f"service_id={settings.CLICK_SERVICE_ID}&"
@@ -227,30 +255,49 @@ class ClickWebhookView(views.APIView):
                     'status', 'paid_amount', 'click_trans_id', 'click_paydoc_id', 'paid_at', 'updated_at',
                 ])
 
-                # Automatically grant or update license!
-                # If dubbing was purchased, also grant the subtitle license automatically.
-                editions_to_grant = ['dubbing', 'subtitle'] if getattr(order, 'edition', 'subtitle') == 'dubbing' else ['subtitle']
-                for ed in editions_to_grant:
-                    existing_license = License.objects.filter(user=order.user, game=order.game, edition=ed).first()
-                    default_id = f"{order.user.id}_{order.game.id}__dub" if ed == 'dubbing' else f"{order.user.id}_{order.game.id}"
-                    license_id = existing_license.id if existing_license else default_id
-                    License.objects.update_or_create(
-                        id=license_id,
+                if order.is_gift:
+                    # Create a claimable gift voucher instead of binding the license to the buyer
+                    Gift.objects.get_or_create(
+                        order=order,
                         defaults={
-                            'user': order.user,
+                            'code': generate_gift_code(),
+                            'sender': order.user,
+                            'sender_name': order.user.display_name or order.user.email.split('@')[0],
+                            'sender_email': order.user.email,
+                            'recipient_name': order.gift_recipient_name,
+                            'message': order.gift_message,
                             'game': order.game,
-                            'edition': ed,
-                            'user_email': order.user.email,
-                            'user_name': order.user.display_name,
-                            'user_photo': order.user.photo_url,
-                            'game_title': f"{order.game.title} (Dublyaj)" if ed == 'dubbing' else order.game.title,
+                            'game_title': order.game_title,
                             'game_slug': order.game.slug,
+                            'edition': getattr(order, 'edition', 'subtitle'),
                             'status': 'active',
-                            'payment_provider': 'click',
-                            'payment_ref': click_trans_id,
-                            'paid_amount': int(amount) if ed == getattr(order, 'edition', 'subtitle') else 0,
                         }
                     )
+                else:
+                    # Automatically grant or update license!
+                    # If dubbing was purchased, also grant the subtitle license automatically.
+                    editions_to_grant = ['dubbing', 'subtitle'] if getattr(order, 'edition', 'subtitle') == 'dubbing' else ['subtitle']
+                    for ed in editions_to_grant:
+                        existing_license = License.objects.filter(user=order.user, game=order.game, edition=ed).first()
+                        default_id = f"{order.user.id}_{order.game.id}__dub" if ed == 'dubbing' else f"{order.user.id}_{order.game.id}"
+                        license_id = existing_license.id if existing_license else default_id
+                        License.objects.update_or_create(
+                            id=license_id,
+                            defaults={
+                                'user': order.user,
+                                'game': order.game,
+                                'edition': ed,
+                                'user_email': order.user.email,
+                                'user_name': order.user.display_name,
+                                'user_photo': order.user.photo_url,
+                                'game_title': f"{order.game.title} (Dublyaj)" if ed == 'dubbing' else order.game.title,
+                                'game_slug': order.game.slug,
+                                'status': 'active',
+                                'payment_provider': 'click',
+                                'payment_ref': click_trans_id,
+                                'paid_amount': int(amount) if ed == getattr(order, 'edition', 'subtitle') else 0,
+                            }
+                        )
 
                 return Response({
                     'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
@@ -261,3 +308,97 @@ class ClickWebhookView(views.APIView):
                 }, status=status.HTTP_200_OK)
 
         return Response({'error': -3, 'error_note': 'Action not found'}, status=status.HTTP_200_OK)
+
+
+class MyGiftsListView(views.APIView):
+    """Returns gifts purchased by the authenticated user."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        gifts = Gift.objects.select_related('game', 'order').filter(sender=request.user).order_by('-created_at')
+        return Response(GiftSerializer(gifts, many=True).data)
+
+
+class GiftDetailView(views.APIView):
+    """Public preview of a gift voucher by code."""
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, code):
+        normalized = str(code or '').strip().upper()
+        gift = Gift.objects.select_related('game').filter(code=normalized).first()
+        if not gift:
+            return Response({'error': 'Sovg‘a kodi topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(PublicGiftSerializer(gift, context={'request': request}).data)
+
+
+class ClaimGiftView(views.APIView):
+    """Atomically claims a gift code and binds the game license(s) to the authenticated user."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, code):
+        normalized = str(code or '').strip().upper()
+        recipient = request.user
+
+        with transaction.atomic():
+            gift = Gift.objects.select_for_update().select_related('game', 'order').filter(code=normalized).first()
+            if not gift:
+                return Response({'error': 'Sovg‘a kodi topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+
+            if gift.status == 'claimed':
+                if gift.claimed_by_id == recipient.id:
+                    return Response(
+                        {'error': 'Siz bu sovg‘ani allaqachon qabul qilgansiz.'},
+                        status=status.HTTP_409_CONFLICT
+                    )
+                return Response(
+                    {'error': 'Bu sovg‘a allaqachon boshqa foydalanuvchi tomonidan qabul qilingan.'},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+            if gift.status != 'active':
+                return Response({'error': 'Bu sovg‘a kodi faol emas.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            if License.objects.filter(user=recipient, game=gift.game, edition=gift.edition, status='active').exists():
+                return Response(
+                    {'error': 'Sizda bu o‘yin litsenziyasi allaqachon mavjud. Sovg‘a saqlanib qoldi — uni boshqa do‘stingizga ulashishingiz mumkin!'},
+                    status=status.HTTP_409_CONFLICT
+                )
+
+            editions_to_grant = ['dubbing', 'subtitle'] if gift.edition == 'dubbing' else ['subtitle']
+            paid_amt = gift.order.paid_amount if gift.order_id else 0
+
+            for ed in editions_to_grant:
+                existing_license = License.objects.filter(user=recipient, game=gift.game, edition=ed).first()
+                default_id = f"{recipient.id}_{gift.game.id}__dub" if ed == 'dubbing' else f"{recipient.id}_{gift.game.id}"
+                license_id = existing_license.id if existing_license else default_id
+                License.objects.update_or_create(
+                    id=license_id,
+                    defaults={
+                        'user': recipient,
+                        'game': gift.game,
+                        'edition': ed,
+                        'user_email': recipient.email,
+                        'user_name': recipient.display_name,
+                        'user_photo': recipient.photo_url,
+                        'game_title': f"{gift.game.title} (Dublyaj)" if ed == 'dubbing' else gift.game.title,
+                        'game_slug': gift.game.slug,
+                        'status': 'active',
+                        'payment_provider': 'gift',
+                        'payment_ref': gift.code,
+                        'paid_amount': paid_amt if ed == gift.edition else 0,
+                        'granted_by': f"gift:{gift.sender_email}",
+                    }
+                )
+
+            gift.status = 'claimed'
+            gift.claimed_by = recipient
+            gift.claimed_by_email = recipient.email
+            gift.claimed_by_name = recipient.display_name or recipient.email.split('@')[0]
+            gift.claimed_at = timezone.now()
+            gift.save(update_fields=['status', 'claimed_by', 'claimed_by_email', 'claimed_by_name', 'claimed_at'])
+
+        return Response({
+            'success': True,
+            'message': f"{gift.game_title} litsenziyasi hisobingizga muvaffaqiyatli biriktirildi!",
+            'gift': PublicGiftSerializer(gift, context={'request': request}).data,
+        })
