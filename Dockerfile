@@ -20,8 +20,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy project code
 COPY . /app/
 
-# Create media and static folders
-RUN mkdir -p /app/staticfiles /app/media
+# Create media, protected_media, and static folders and run as non-root user
+RUN adduser --disabled-password --gecos "" appuser \
+    && mkdir -p /app/staticfiles /app/media /app/protected_media \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8000
 

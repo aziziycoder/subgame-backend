@@ -19,6 +19,7 @@ class Order(models.Model):
     user_email = models.EmailField()
     game_title = models.CharField(max_length=255)
     game_slug = models.CharField(max_length=120)
+    edition = models.CharField(max_length=20, default='subtitle')
     
     amount = models.IntegerField(default=15000)
     currency = models.CharField(max_length=10, default='UZS')
@@ -27,7 +28,12 @@ class Order(models.Model):
     payment_provider = models.CharField(max_length=50, default='click')
     click_trans_id = models.CharField(max_length=100, blank=True, default='')
     click_paydoc_id = models.CharField(max_length=100, blank=True, default='')
+    # Click requires merchant_prepare_id and merchant_confirm_id to be integers.
+    click_prepare_id = models.IntegerField(null=True, blank=True)
     paid_amount = models.IntegerField(default=0)
+    # When Click confirmed the payment. A retried checkout reuses its unpaid order, so
+    # created_at can be days earlier than the payment. Empty on orders imported from Firestore.
+    paid_at = models.DateTimeField(null=True, blank=True, db_index=True)
     error_note = models.TextField(blank=True, default='')
     
     created_at = models.DateTimeField(default=timezone.now)

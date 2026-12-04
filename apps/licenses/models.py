@@ -21,6 +21,7 @@ class License(models.Model):
     user_photo = models.TextField(blank=True, default='')
     game_title = models.CharField(max_length=255)
     game_slug = models.CharField(max_length=120, db_index=True)
+    edition = models.CharField(max_length=20, default='subtitle')
     
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active')
     
@@ -34,6 +35,8 @@ class License(models.Model):
     payment_ref = models.CharField(max_length=100, blank=True, default='')
     paid_amount = models.IntegerField(default=0)
     revoked_reason = models.TextField(blank=True, default='')
+    admin_note = models.TextField(blank=True, default='')
+    granted_by = models.CharField(max_length=255, blank=True, default='')
     
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
@@ -41,7 +44,7 @@ class License(models.Model):
     class Meta:
         db_table = 'subgame_licenses'
         ordering = ['-created_at']
-        unique_together = ('user', 'game')
+        unique_together = ('user', 'game', 'edition')
 
     def __str__(self):
         return f"{self.user.email} - {self.game.title} ({self.status})"
@@ -52,9 +55,12 @@ class DeviceSession(models.Model):
         ('pending', 'Kutilmoqda'),
         ('approved', 'Tasdiqlangan'),
         ('expired', 'Muddati o‘tgan'),
+        ('consumed', 'Ishlatilgan'),
     )
 
     session_id = models.CharField(max_length=32, primary_key=True)  # 6-digit code or uuid
+    # Known only to the launcher that created the session; the short code alone must not yield JWTs.
+    poll_token = models.CharField(max_length=64, blank=True, default='')
     device_id = models.CharField(max_length=128)
     device_name = models.CharField(max_length=128, blank=True, default='')
     hwid = models.CharField(max_length=128, blank=True, default='')

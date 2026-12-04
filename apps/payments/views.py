@@ -1,5 +1,9 @@
 import hashlib
+import hmac
+import secrets
+import string
 import urllib.parse
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -11,58 +15,71 @@ from apps.licenses.models import License
 from .models import Order
 from .serializers import OrderSerializer
 
+ORDER_ID_ALPHABET = string.ascii_uppercase + string.digits
+ORDER_ID_LENGTH = 20
+MAX_CLICK_INT = 2_147_483_647
+
+
+def click_price(game, edition='subtitle'):
+    """Price in so'm with the same precedence as the site, or None when free."""
+    if edition == 'dubbing':
+        val = game.dubbing_price or ''
+        digits = ''.join(c for c in val if c.isdigit())
+        if digits and int(digits) > 0:
+            return int(digits)
+        return 15000 if game.is_dubbing_paid else None
+
+    for value in (game.subtitle_price, game.price):
+        digits = ''.join(c for c in (value or '') if c.isdigit())
+        if digits and int(digits) > 0:
+            return int(digits)
+    return 15000 if game.is_paid else None
+
+
+def generate_order_id():
+    """Random id sent to Click as merchant_trans_id; it carries no user or game data."""
+    return ''.join(secrets.choice(ORDER_ID_ALPHABET) for _ in range(ORDER_ID_LENGTH))
+
 
 class CreateOrderView(views.APIView):
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        game_id = request.data.get('gameId') or request.data.get('gameSlug')
-        custom_amount = request.data.get('amount')
-        user_id = request.data.get('userId')
-        user_email = request.data.get('userEmail')
+        raw_game_id = request.data.get('gameId') or request.data.get('gameSlug')
+        req_edition = request.data.get('edition')
+        edition = 'dubbing' if (req_edition == 'dubbing' or str(raw_game_id).endswith('__dub')) else 'subtitle'
+        lookup_id = str(raw_game_id)[:-5] if str(raw_game_id).endswith('__dub') else str(raw_game_id)
+        target_user = request.user
 
-        # Determine user: authenticated session or via userId / userEmail
-        from apps.users.models import User
-        target_user = None
-        if request.user and request.user.is_authenticated:
-            target_user = request.user
-        elif user_id:
-            target_user = User.objects.filter(id=user_id).first()
-            if not target_user and user_email:
-                target_user = User.objects.filter(email=user_email).first()
-            if not target_user and user_email:
-                target_user = User.objects.create_user(
-                    email=user_email,
-                    id=user_id,
-                    display_name=user_email.split('@')[0]
-                )
-
-        if not target_user:
-            return Response({'error': 'Foydalanuvchi aniqlanmadi.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        game = Game.objects.filter(id=game_id).first() or Game.objects.filter(slug=game_id).first()
+        game = Game.objects.filter(id=lookup_id).first() or Game.objects.filter(slug=lookup_id).first()
         if not game:
             return Response({'error': 'O‘yin topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
 
-        # Parse numeric amount
-        if custom_amount:
-            amount = int(custom_amount)
-        else:
-            raw_price = ''.join(c for c in (game.subtitle_price or game.price) if c.isdigit())
-            amount = int(raw_price) if raw_price else 15000
+        if not settings.CLICK_SERVICE_ID or not settings.CLICK_MERCHANT_ID:
+            return Response({'error': 'Click to‘lovi hozircha sozlanmagan.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        # Click limits merchant_trans_id to 50 characters.
-        # User ID is 28 chars, so limit game slug to 18 chars (28 + 2 + 18 = 48 chars).
-        clean_slug = (game.slug or game.id)[:18]
-        order_id = f"{target_user.id}__{clean_slug}"
+        if License.objects.filter(user=target_user, game=game, edition=edition, status='active').exists():
+            return Response({'error': 'Bu paket uchun sizda faol litsenziya bor.'}, status=status.HTTP_409_CONFLICT)
+
+        # The price always comes from the game record, never from the client.
+        amount = click_price(game, edition=edition)
+        if amount is None:
+            return Response({'error': 'Bu paket bepul, to‘lov talab qilinmaydi.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Retrying a checkout keeps its unpaid order. Orders in the old {user}__{slug} format are left alone.
+        existing_order = Order.objects.filter(user=target_user, game=game, edition=edition).exclude(status='paid').exclude(
+            order_id__contains='__'
+        ).order_by('-created_at').first()
+        order_id = existing_order.order_id if existing_order else generate_order_id()
 
         order, _ = Order.objects.update_or_create(
             order_id=order_id,
             defaults={
                 'user': target_user,
                 'game': game,
+                'edition': edition,
                 'user_email': target_user.email,
-                'game_title': game.title,
+                'game_title': f"{game.title} (Dublyaj)" if edition == 'dubbing' else game.title,
                 'game_slug': game.slug,
                 'amount': amount,
                 'currency': 'UZS',
@@ -85,8 +102,17 @@ class CreateOrderView(views.APIView):
             'orderId': order.order_id,
             'amount': amount,
             'clickUrl': click_url,
-            'isSandbox': not bool(settings.CLICK_SECRET_KEY)
+            'isSandbox': False
         })
+
+
+class AdminOrderListView(views.APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if not request.user.is_admin:
+            return Response({'error': 'Ruxsat berilmagan.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response(OrderSerializer(Order.objects.all(), many=True).data)
 
 
 class ClickWebhookView(views.APIView):
@@ -102,101 +128,136 @@ class ClickWebhookView(views.APIView):
         service_id = str(data.get('service_id', ''))
         click_paydoc_id = str(data.get('click_paydoc_id', ''))
         merchant_trans_id = str(data.get('merchant_trans_id', ''))
-        amount = float(data.get('amount', 0))
-        action = int(data.get('action', -1))
-        error = int(data.get('error', 0))
+        try:
+            amount = Decimal(str(data.get('amount', '')))
+            action = int(data.get('action', -1))
+            error = int(data.get('error', 0))
+        except (TypeError, ValueError, InvalidOperation):
+            return Response({'error': -8, 'error_note': 'Error in request from click'}, status=status.HTTP_200_OK)
+        if action == -1:
+            if request.path.rstrip('/').endswith('prepare'):
+                action = 0
+            elif request.path.rstrip('/').endswith('complete'):
+                action = 1
         error_note = str(data.get('error_note', ''))
         sign_time = str(data.get('sign_time', ''))
         sign_string = str(data.get('sign_string', '')).lower()
         merchant_prepare_id = str(data.get('merchant_prepare_id', ''))
 
-        # 1. Signature Verification
+        # 1. Service ID & Signature Verification
         secret = settings.CLICK_SECRET_KEY
-        if secret and sign_string != 'sandbox_bypass':
-            raw_amt_str = str(data.get('amount', ''))
-            if action == 0:
-                expected_sign = hashlib.md5(
-                    f"{click_trans_id}{service_id}{secret}{merchant_trans_id}{raw_amt_str}{action}{sign_time}".encode('utf-8')
-                ).hexdigest().lower()
-            else:
-                expected_sign = hashlib.md5(
-                    f"{click_trans_id}{service_id}{secret}{merchant_trans_id}{merchant_prepare_id}{raw_amt_str}{action}{sign_time}".encode('utf-8')
-                ).hexdigest().lower()
+        configured_service_id = str(settings.CLICK_SERVICE_ID or '').strip()
+        if not secret or (configured_service_id and service_id != configured_service_id):
+            return Response({'error': -1, 'error_note': 'SIGN CHECK FAILED!'}, status=status.HTTP_200_OK)
 
-            if sign_string != expected_sign:
-                return Response({'error': -1, 'error_note': 'SIGN CHECK FAILED!'}, status=status.HTTP_200_OK)
-
-        # 2. Find Order (handles exact match, startswith, and 50-char truncation)
-        order = Order.objects.filter(order_id=merchant_trans_id).first()
-        if not order:
-            order = Order.objects.filter(order_id__startswith=merchant_trans_id).first()
-        if not order and '__' in merchant_trans_id:
-            user_part, game_part = merchant_trans_id.split('__', 1)
-            order = Order.objects.filter(user_id=user_part, game_slug__startswith=game_part).first()
-            if not order:
-                order = Order.objects.filter(user_id=user_part).order_by('-created_at').first()
-
-        if not order:
-            return Response({'error': -5, 'error_note': 'User or Order does not exist'}, status=status.HTTP_200_OK)
-
-        # 3. Action 0: PREPARE
+        raw_amt_str = str(data.get('amount', ''))
         if action == 0:
-            if order.status == 'paid':
-                return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
+            expected_sign = hashlib.md5(
+                f"{click_trans_id}{service_id}{secret}{merchant_trans_id}{raw_amt_str}{action}{sign_time}".encode('utf-8')
+            ).hexdigest().lower()
+        else:
+            expected_sign = hashlib.md5(
+                f"{click_trans_id}{service_id}{secret}{merchant_trans_id}{merchant_prepare_id}{raw_amt_str}{action}{sign_time}".encode('utf-8')
+            ).hexdigest().lower()
 
-            order.status = 'prepared'
-            order.click_trans_id = click_trans_id
-            order.click_paydoc_id = click_paydoc_id
-            order.save(update_fields=['status', 'click_trans_id', 'click_paydoc_id', 'updated_at'])
+        if not hmac.compare_digest(sign_string, expected_sign):
+            return Response({'error': -1, 'error_note': 'SIGN CHECK FAILED!'}, status=status.HTTP_200_OK)
 
-            return Response({
-                'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
-                'merchant_trans_id': merchant_trans_id,
-                'merchant_prepare_id': merchant_trans_id,
-                'error': 0,
-                'error_note': 'Success'
-            }, status=status.HTTP_200_OK)
+        # 2. Find Order inside an atomic row lock to prevent concurrent Prepare/Complete races.
+        with transaction.atomic():
+            order = Order.objects.select_for_update().filter(order_id=merchant_trans_id).first()
 
-        # 4. Action 1: COMPLETE
-        if action == 1:
-            if error < 0:
-                order.status = 'cancelled'
-                order.error_note = error_note
-                order.save(update_fields=['status', 'error_note', 'updated_at'])
-                return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+            if not order:
+                return Response({'error': -5, 'error_note': 'User or Order does not exist'}, status=status.HTTP_200_OK)
 
-            with transaction.atomic():
+            if amount != Decimal(order.amount):
+                return Response({'error': -2, 'error_note': 'Incorrect parameter amount'}, status=status.HTTP_200_OK)
+
+            # 3. Action 0: PREPARE
+            if action == 0:
+                if order.status == 'paid':
+                    return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
+
+                order.status = 'prepared'
+                order.click_trans_id = click_trans_id
+                order.click_paydoc_id = click_paydoc_id
+                order.click_prepare_id = order.click_prepare_id or secrets.randbelow(MAX_CLICK_INT) + 1
+                order.save(update_fields=['status', 'click_trans_id', 'click_paydoc_id', 'click_prepare_id', 'updated_at'])
+
+                return Response({
+                    'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
+                    'merchant_trans_id': merchant_trans_id,
+                    'merchant_prepare_id': order.click_prepare_id,
+                    'error': 0,
+                    'error_note': 'Success'
+                }, status=status.HTTP_200_OK)
+
+            # 4. Action 1: COMPLETE
+            if action == 1:
+                if order.status == 'paid':
+                    # A retry of the completed transaction must not fail; anything else is a second payment.
+                    if order.click_trans_id != click_trans_id:
+                        return Response({'error': -4, 'error_note': 'Already paid'}, status=status.HTTP_200_OK)
+                    return Response({
+                        'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
+                        'merchant_trans_id': merchant_trans_id,
+                        'merchant_confirm_id': order.click_prepare_id,
+                        'error': 0,
+                        'error_note': 'Success'
+                    }, status=status.HTTP_200_OK)
+
+                if str(order.click_prepare_id) != merchant_prepare_id:
+                    return Response({'error': -6, 'error_note': 'Transaction does not exist'}, status=status.HTTP_200_OK)
+
+                if order.status == 'cancelled':
+                    return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+
+                if error < 0:
+                    order.status = 'cancelled'
+                    order.error_note = error_note
+                    order.save(update_fields=['status', 'error_note', 'updated_at'])
+                    return Response({'error': -9, 'error_note': 'Transaction cancelled'}, status=status.HTTP_200_OK)
+
                 order.status = 'paid'
                 order.paid_amount = int(amount)
                 order.click_trans_id = click_trans_id
                 order.click_paydoc_id = click_paydoc_id
-                order.save(update_fields=['status', 'paid_amount', 'click_trans_id', 'click_paydoc_id', 'updated_at'])
+                order.paid_at = timezone.now()
+                order.save(update_fields=[
+                    'status', 'paid_amount', 'click_trans_id', 'click_paydoc_id', 'paid_at', 'updated_at',
+                ])
 
                 # Automatically grant or update license!
-                license_id = f"{order.user.id}_{order.game.id}"
-                License.objects.update_or_create(
-                    id=license_id,
-                    defaults={
-                        'user': order.user,
-                        'game': order.game,
-                        'user_email': order.user.email,
-                        'user_name': order.user.display_name,
-                        'user_photo': order.user.photo_url,
-                        'game_title': order.game.title,
-                        'game_slug': order.game.slug,
-                        'status': 'active',
-                        'payment_provider': 'click',
-                        'payment_ref': click_trans_id,
-                        'paid_amount': int(amount),
-                    }
-                )
+                # If dubbing was purchased, also grant the subtitle license automatically.
+                editions_to_grant = ['dubbing', 'subtitle'] if getattr(order, 'edition', 'subtitle') == 'dubbing' else ['subtitle']
+                for ed in editions_to_grant:
+                    existing_license = License.objects.filter(user=order.user, game=order.game, edition=ed).first()
+                    default_id = f"{order.user.id}_{order.game.id}__dub" if ed == 'dubbing' else f"{order.user.id}_{order.game.id}"
+                    license_id = existing_license.id if existing_license else default_id
+                    License.objects.update_or_create(
+                        id=license_id,
+                        defaults={
+                            'user': order.user,
+                            'game': order.game,
+                            'edition': ed,
+                            'user_email': order.user.email,
+                            'user_name': order.user.display_name,
+                            'user_photo': order.user.photo_url,
+                            'game_title': f"{order.game.title} (Dublyaj)" if ed == 'dubbing' else order.game.title,
+                            'game_slug': order.game.slug,
+                            'status': 'active',
+                            'payment_provider': 'click',
+                            'payment_ref': click_trans_id,
+                            'paid_amount': int(amount) if ed == getattr(order, 'edition', 'subtitle') else 0,
+                        }
+                    )
 
-            return Response({
-                'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
-                'merchant_trans_id': merchant_trans_id,
-                'merchant_confirm_id': click_trans_id,
-                'error': 0,
-                'error_note': 'Success'
-            }, status=status.HTTP_200_OK)
+                return Response({
+                    'click_trans_id': int(click_trans_id) if click_trans_id.isdigit() else click_trans_id,
+                    'merchant_trans_id': merchant_trans_id,
+                    'merchant_confirm_id': order.click_prepare_id,
+                    'error': 0,
+                    'error_note': 'Success'
+                }, status=status.HTTP_200_OK)
 
         return Response({'error': -3, 'error_note': 'Action not found'}, status=status.HTTP_200_OK)
