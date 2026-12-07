@@ -1,17 +1,20 @@
 from django.db import IntegrityError, transaction
-from django.db.models import Count
+from django.db.models import Count, IntegerField, OuterRef, Subquery, Sum
+from django.db.models.functions import Coalesce
 from rest_framework import generics, permissions, status, views
 from rest_framework.response import Response
 
 from apps.games.models import Game
 from apps.users.permissions import IsAdmin
 from . import steam
-from .models import Issue, GameSuggestion, TranslationRequest, TranslationVote
+from .models import Issue, GameSuggestion, TranslationDonation, TranslationRequest, TranslationVote
 from .serializers import IssueSerializer, GameSuggestionSerializer
 
 REQUESTS_PAGE_SIZE = 20
 MIN_SEARCH_LENGTH = 2
 VALID_STATUSES = {value for value, _ in TranslationRequest.STATUS_CHOICES}
+MIN_DONATION_GOAL = 1000
+MAX_DONATION_GOAL = 100_000_000
 
 
 class IssueCreateView(generics.CreateAPIView):
@@ -41,7 +44,9 @@ def game_summary(game):
     return {'slug': game.slug, 'title': game.title, 'subtitleStatus': game.subtitle_status}
 
 
-def serialize_request(item, *, votes, has_voted, rank=None, include_admin=False):
+def serialize_request(item, *, votes, has_voted, donated=0, rank=None, include_admin=False):
+    goal = item.donation_goal or 0
+    percent = min(100, round((donated * 100) / goal)) if goal > 0 else 0
     data = {
         'id': item.id,
         'steamAppId': item.steam_app_id,
@@ -50,6 +55,10 @@ def serialize_request(item, *, votes, has_voted, rank=None, include_admin=False)
         'status': item.status,
         'votes': votes,
         'hasVoted': has_voted,
+        'donationGoal': goal,
+        'donatedAmount': donated,
+        'donationPercent': percent,
+        'isFunded': bool(goal > 0 and donated >= goal),
         'rank': rank,
         'game': game_summary(item.game),
         'createdAt': item.created_at.isoformat(),
@@ -57,6 +66,46 @@ def serialize_request(item, *, votes, has_voted, rank=None, include_admin=False)
     if include_admin:
         data['adminNote'] = item.admin_note
     return data
+
+
+def serialize_donation(donation):
+    return {
+        'id': donation.id,
+        'requestId': donation.request_id,
+        'donorName': donation.donor_name or (donation.user.display_name if donation.user_id else '') or 'Anonim homiy',
+        'donorEmail': donation.donor_email or (donation.user.email if donation.user_id else ''),
+        'amount': donation.amount,
+        'source': donation.source,
+        'note': donation.note,
+        'createdAt': donation.created_at.isoformat(),
+    }
+
+
+def donated_total_subquery():
+    return Coalesce(
+        Subquery(
+            TranslationDonation.objects.filter(request=OuterRef('pk'))
+            .values('request')
+            .annotate(total=Sum('amount'))
+            .values('total')[:1],
+            output_field=IntegerField(),
+        ),
+        0,
+    )
+
+
+def donated_amount(item):
+    return TranslationDonation.objects.filter(request=item).aggregate(total=Coalesce(Sum('amount'), 0))['total'] or 0
+
+
+def sync_funded_status(item, total=None):
+    """Automatically promote open requests to accepted when their donation goal is reached."""
+    if total is None:
+        total = donated_amount(item)
+    if item.donation_goal > 0 and total >= item.donation_goal and item.status == TranslationRequest.STATUS_OPEN:
+        item.status = TranslationRequest.STATUS_ACCEPTED
+        item.save(update_fields=['status'])
+    return total
 
 
 def voted_request_ids(user, request_ids):
@@ -77,7 +126,10 @@ class TranslationRequestListView(views.APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        qs = TranslationRequest.objects.select_related('game').annotate(vote_total=Count('votes'))
+        qs = TranslationRequest.objects.select_related('game').annotate(
+            vote_total=Count('votes'),
+            donated_total=donated_total_subquery(),
+        )
 
         status_param = request.query_params.get('status', 'active')
         if status_param == 'active':
@@ -107,6 +159,7 @@ class TranslationRequestListView(views.APIView):
                 item,
                 votes=item.vote_total,
                 has_voted=item.id in voted,
+                donated=item.donated_total,
                 # A position in a filtered list is not the game's place in the ranking.
                 rank=None if search else offset + index + 1,
                 include_admin=include_admin,
@@ -146,7 +199,7 @@ class SteamGameSearchView(views.APIView):
             item.steam_app_id: item
             for item in TranslationRequest.objects.filter(steam_app_id__in=app_ids)
             .select_related('game')
-            .annotate(vote_total=Count('votes'))
+            .annotate(vote_total=Count('votes'), donated_total=donated_total_subquery())
         }
         voted = voted_request_ids(request.user, [item.id for item in requests_by_app.values()])
 
@@ -157,7 +210,10 @@ class SteamGameSearchView(views.APIView):
                 **item,
                 'siteGame': game_summary(site_games.get(item['steamAppId'])),
                 'request': serialize_request(
-                    existing, votes=existing.vote_total, has_voted=existing.id in voted
+                    existing,
+                    votes=existing.vote_total,
+                    has_voted=existing.id in voted,
+                    donated=existing.donated_total,
                 ) if existing else None,
             })
         return Response({'results': results})
@@ -209,13 +265,13 @@ class TranslationVoteView(views.APIView):
             created = False
 
         return Response(
-            serialize_request(item, votes=vote_count(item), has_voted=True),
+            serialize_request(item, votes=vote_count(item), has_voted=True, donated=donated_amount(item)),
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
 
 class TranslationUnvoteView(views.APIView):
-    """DELETE takes the user's vote back. An open request left with no votes disappears."""
+    """DELETE takes the user's vote back. An open request left with no votes or donations disappears."""
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -226,14 +282,18 @@ class TranslationUnvoteView(views.APIView):
 
         TranslationVote.objects.filter(request=item, user=request.user).delete()
         votes = vote_count(item)
-        if votes == 0 and item.status == TranslationRequest.STATUS_OPEN:
+        donated = donated_amount(item)
+        if votes == 0 and donated == 0 and item.status == TranslationRequest.STATUS_OPEN:
             item.delete()
             return Response({'deleted': True, 'request': None})
-        return Response({'deleted': False, 'request': serialize_request(item, votes=votes, has_voted=False)})
+        return Response({
+            'deleted': False,
+            'request': serialize_request(item, votes=votes, has_voted=False, donated=donated),
+        })
 
 
 class AdminTranslationRequestView(views.APIView):
-    """PATCH status, linked game and note; DELETE removes the request with its votes."""
+    """PATCH status, linked game, donation goal and note; DELETE removes the request with its votes."""
 
     permission_classes = [IsAdmin]
 
@@ -258,16 +318,122 @@ class AdminTranslationRequestView(views.APIView):
             else:
                 item.game = None
             update_fields.append('game')
+        if 'donationGoal' in request.data:
+            try:
+                goal = int(request.data['donationGoal'])
+                if goal < MIN_DONATION_GOAL or goal > MAX_DONATION_GOAL:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': f'Donat limiti {MIN_DONATION_GOAL:,} dan {MAX_DONATION_GOAL:,} so‘mgacha bo‘lishi kerak.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            item.donation_goal = goal
+            update_fields.append('donation_goal')
         if 'adminNote' in request.data:
             item.admin_note = str(request.data['adminNote'] or '')
             update_fields.append('admin_note')
 
         if update_fields:
             item.save(update_fields=update_fields)
-        return Response(serialize_request(item, votes=vote_count(item), has_voted=False, include_admin=True))
+
+        total_donated = donated_amount(item)
+        if 'donationGoal' in request.data and 'status' not in request.data:
+            sync_funded_status(item, total_donated)
+
+        return Response(
+            serialize_request(
+                item,
+                votes=vote_count(item),
+                has_voted=False,
+                donated=total_donated,
+                include_admin=True,
+            )
+        )
 
     def delete(self, request, pk):
         deleted, _ = TranslationRequest.objects.filter(pk=pk).delete()
         if not deleted:
             return Response({'error': 'Taklif topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminTranslationDonationListCreateView(views.APIView):
+    """GET donations for a request; POST adds an external/manual donation from admin panel."""
+
+    permission_classes = [IsAdmin]
+
+    def get(self, request, pk):
+        item = TranslationRequest.objects.filter(pk=pk).first()
+        if item is None:
+            return Response({'error': 'Taklif topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+        donations = TranslationDonation.objects.select_related('user').filter(request=item).order_by('-created_at')
+        return Response({
+            'donations': [serialize_donation(d) for d in donations],
+            'donatedAmount': donated_amount(item),
+            'donationGoal': item.donation_goal,
+        })
+
+    def post(self, request, pk):
+        with transaction.atomic():
+            item = TranslationRequest.objects.select_for_update().select_related('game').filter(pk=pk).first()
+            if item is None:
+                return Response({'error': 'Taklif topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+
+            try:
+                amount = int(request.data.get('amount'))
+                if amount < 1000 or amount > MAX_DONATION_GOAL:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Donat summasi kamida 1 000 so‘m bo‘lishi kerak.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            donor_name = str(request.data.get('donorName') or '').strip()[:120]
+            note = str(request.data.get('note') or '').strip()[:255] or 'Admin orqali qo‘shilgan donat'
+
+            donation = TranslationDonation.objects.create(
+                request=item,
+                donor_name=donor_name or 'Tashqi homiy',
+                amount=amount,
+                source=TranslationDonation.SOURCE_MANUAL,
+                note=note,
+            )
+            total_donated = sync_funded_status(item)
+
+        return Response({
+            'donation': serialize_donation(donation),
+            'request': serialize_request(
+                item,
+                votes=vote_count(item),
+                has_voted=False,
+                donated=total_donated,
+                include_admin=True,
+            ),
+        }, status=status.HTTP_201_CREATED)
+
+
+class AdminTranslationDonationDeleteView(views.APIView):
+    """DELETE removes a donation entry and returns the updated request totals."""
+
+    permission_classes = [IsAdmin]
+
+    def delete(self, request, donation_id):
+        with transaction.atomic():
+            donation = TranslationDonation.objects.select_related('request', 'request__game').filter(pk=donation_id).first()
+            if donation is None:
+                return Response({'error': 'Donat topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+            item = donation.request
+            donation.delete()
+            total_donated = donated_amount(item)
+
+        return Response({
+            'request': serialize_request(
+                item,
+                votes=vote_count(item),
+                has_voted=False,
+                donated=total_donated,
+                include_admin=True,
+            ),
+        })

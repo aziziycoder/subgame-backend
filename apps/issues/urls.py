@@ -1,5 +1,7 @@
 from django.urls import path
 from .views import (
+    AdminTranslationDonationDeleteView,
+    AdminTranslationDonationListCreateView,
     AdminTranslationRequestView,
     IssueCreateView,
     SteamGameSearchView,
@@ -17,4 +19,14 @@ urlpatterns = [
     path('requests/vote/', TranslationVoteView.as_view(), name='translation-request-vote'),
     path('requests/<int:pk>/vote/', TranslationUnvoteView.as_view(), name='translation-request-unvote'),
     path('admin/requests/<int:pk>/', AdminTranslationRequestView.as_view(), name='translation-request-admin'),
+    path(
+        'admin/requests/<int:pk>/donations/',
+        AdminTranslationDonationListCreateView.as_view(),
+        name='translation-request-donations-admin',
+    ),
+    path(
+        'admin/donations/<int:donation_id>/',
+        AdminTranslationDonationDeleteView.as_view(),
+        name='translation-donation-delete-admin',
+    ),
 ]

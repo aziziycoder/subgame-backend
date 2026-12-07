@@ -5,6 +5,7 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.games.models import Game
+from apps.issues.models import TranslationDonation, TranslationRequest
 from apps.licenses.models import License
 from apps.users.models import User
 from .models import Order, Gift
@@ -426,3 +427,52 @@ class GiftFlowTests(APITestCase):
         self.assertEqual(res.status_code, 409)
         gift.refresh_from_db()
         self.assertEqual(gift.status, 'active')
+
+
+@override_settings(CLICK_SECRET_KEY=SECRET, CLICK_SERVICE_ID='2', CLICK_MERCHANT_ID='10')
+class DonationPaymentTests(APITestCase):
+    def setUp(self):
+        self.donor = User.objects.create_user(email='donor@example.com', id='donor-1', display_name='Jasur')
+        self.tr_req = TranslationRequest.objects.create(
+            steam_app_id=570940,
+            title='Dark Souls',
+            donation_goal=50000,
+        )
+
+    def _auth(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+
+    def test_click_donation_records_donation_and_promotes_when_goal_reached(self):
+        self._auth(self.donor)
+        create_res = self.client.post('/api/v1/payments/donation/create/', {
+            'requestId': self.tr_req.id,
+            'amount': 50000,
+        }, format='json')
+        self.assertEqual(create_res.status_code, 200)
+        order_id = create_res.data['orderId']
+        self.assertIn('/suggestions%3Fdonation%3Dsuccess', create_res.data['clickUrl'])
+
+        Order.objects.filter(order_id=order_id).update(click_prepare_id=PREPARE_ID, status='prepared')
+        sign = hashlib.md5(f"7772{SECRET}{order_id}{PREPARE_ID}500001t".encode('utf-8')).hexdigest()
+        self.client.credentials()
+        webhook_res = self.client.post('/api/v1/payments/click/complete/', {
+            'click_trans_id': '777',
+            'service_id': '2',
+            'click_paydoc_id': '88',
+            'merchant_trans_id': order_id,
+            'merchant_prepare_id': PREPARE_ID,
+            'amount': '50000',
+            'action': 1,
+            'error': 0,
+            'error_note': '',
+            'sign_time': 't',
+            'sign_string': sign,
+        }, format='json')
+        self.assertEqual(webhook_res.data['error'], 0)
+
+        donation = TranslationDonation.objects.get(order_id=order_id)
+        self.assertEqual(donation.amount, 50000)
+        self.assertEqual(donation.source, TranslationDonation.SOURCE_CLICK)
+        self.tr_req.refresh_from_db()
+        self.assertEqual(self.tr_req.status, TranslationRequest.STATUS_ACCEPTED)
