@@ -35,6 +35,11 @@ class Order(models.Model):
     # created_at can be days earlier than the payment. Empty on orders imported from Firestore.
     paid_at = models.DateTimeField(null=True, blank=True, db_index=True)
     error_note = models.TextField(blank=True, default='')
+
+    # Gift checkout metadata
+    is_gift = models.BooleanField(default=False)
+    gift_recipient_name = models.CharField(max_length=100, blank=True, default='')
+    gift_message = models.CharField(max_length=300, blank=True, default='')
     
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
@@ -45,3 +50,40 @@ class Order(models.Model):
 
     def __str__(self):
         return f"Order {self.order_id} ({self.status}) - {self.amount} {self.currency}"
+
+
+class Gift(models.Model):
+    STATUS_CHOICES = (
+        ('active', 'Faol'),
+        ('claimed', 'Qabul qilingan'),
+        ('revoked', 'Bekor qilingan'),
+    )
+
+    code = models.CharField(max_length=32, primary_key=True)  # e.g. SG-8K4M-9P2X
+    order = models.OneToOneField(Order, on_delete=models.CASCADE, related_name='gift')
+    sender = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sent_gifts')
+    sender_name = models.CharField(max_length=255, blank=True, default='')
+    sender_email = models.EmailField(db_index=True)
+
+    recipient_name = models.CharField(max_length=100, blank=True, default='')
+    message = models.CharField(max_length=300, blank=True, default='')
+
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='gifts')
+    game_title = models.CharField(max_length=255)
+    game_slug = models.CharField(max_length=120, db_index=True)
+    edition = models.CharField(max_length=20, default='subtitle')
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active', db_index=True)
+    claimed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='claimed_gifts')
+    claimed_by_email = models.EmailField(blank=True, default='')
+    claimed_by_name = models.CharField(max_length=255, blank=True, default='')
+    claimed_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = 'subgame_gifts'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Gift {self.code} ({self.game_title} - {self.status})"
