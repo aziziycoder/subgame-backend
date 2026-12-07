@@ -70,7 +70,7 @@ class Game(models.Model):
     
     # Launcher specific parameters
     default_exe_name = models.CharField(max_length=255, blank=True, default='')
-    target_file_name = models.CharField(max_length=255, blank=True, default='')
+    target_file_name = models.CharField(max_length=2000, blank=True, default='')
     target_relative_dir = models.CharField(max_length=255, blank=True, default='')
     key_prefix = models.CharField(max_length=50, blank=True, default='')
     
@@ -106,7 +106,7 @@ class SubtitleVariant(models.Model):
     subtitle_version = models.CharField(max_length=50, default='v1.0.0')
     subtitle_size = models.CharField(max_length=50, blank=True, default='')
     subtitle_download_url = models.URLField(max_length=1000, blank=True, default='')
-    target_file_name = models.CharField(max_length=255, blank=True, default='')
+    target_file_name = models.CharField(max_length=2000, blank=True, default='')
     target_relative_dir = models.CharField(max_length=255, blank=True, default='')
     default_exe_name = models.CharField(max_length=255, blank=True, default='')
     sort_order = models.IntegerField(default=0)
