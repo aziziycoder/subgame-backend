@@ -376,7 +376,9 @@ class AdminTranslationDonationListCreateView(views.APIView):
 
     def post(self, request, pk):
         with transaction.atomic():
-            item = TranslationRequest.objects.select_for_update().select_related('game').filter(pk=pk).first()
+            # Do not select_related the nullable `game` FK inside select_for_update():
+            # PostgreSQL rejects FOR UPDATE on the nullable side of a LEFT OUTER JOIN.
+            item = TranslationRequest.objects.select_for_update().filter(pk=pk).first()
             if item is None:
                 return Response({'error': 'Taklif topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
 
