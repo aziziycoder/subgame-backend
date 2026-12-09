@@ -11,9 +11,15 @@ from rest_framework import views, status, permissions
 from rest_framework.response import Response
 
 from apps.games.models import Game
+from apps.issues import steam
+from apps.issues.models import TranslationDonation, TranslationRequest
+from apps.issues.views import site_games_by_steam_id, sync_funded_status
 from apps.licenses.models import License
 from .models import Order, Gift
 from .serializers import OrderSerializer, GiftSerializer, PublicGiftSerializer
+
+MIN_DONATION_AMOUNT = 1000
+MAX_DONATION_AMOUNT = 50_000_000
 
 ORDER_ID_ALPHABET = string.ascii_uppercase + string.digits
 ORDER_ID_LENGTH = 20
@@ -131,6 +137,100 @@ class CreateOrderView(views.APIView):
             'amount': amount,
             'clickUrl': click_url,
             'isSandbox': False
+        })
+
+
+class CreateDonationOrderView(views.APIView):
+    """Creates a Click checkout order to donate toward a game's translation goal."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        if not settings.CLICK_SERVICE_ID or not settings.CLICK_MERCHANT_ID:
+            return Response({'error': 'Click to‘lovi hozircha sozlanmagan.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        try:
+            amount = int(request.data.get('amount'))
+            if amount < MIN_DONATION_AMOUNT or amount > MAX_DONATION_AMOUNT:
+                raise ValueError
+        except (TypeError, ValueError):
+            return Response(
+                {'error': f'Donat summasi {MIN_DONATION_AMOUNT:,} dan {MAX_DONATION_AMOUNT:,} so‘mgacha bo‘lishi kerak.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        request_id = request.data.get('requestId')
+        steam_app_id = request.data.get('steamAppId')
+        tr_req = None
+
+        if request_id is not None:
+            tr_req = TranslationRequest.objects.select_related('game').filter(pk=request_id).first()
+            if not tr_req:
+                return Response({'error': 'O‘yin taklifi topilmadi.'}, status=status.HTTP_404_NOT_FOUND)
+        elif steam_app_id is not None:
+            try:
+                app_id = int(steam_app_id)
+                if app_id <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return Response({'error': 'Steam ID noto‘g‘ri.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            if site_games_by_steam_id().get(app_id):
+                return Response({'error': 'Bu o‘yin saytda allaqachon bor.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            tr_req = TranslationRequest.objects.select_related('game').filter(steam_app_id=app_id).first()
+            if tr_req is None:
+                try:
+                    details = steam.get_game(app_id)
+                except steam.SteamUnavailable:
+                    return Response(
+                        {'error': 'Steam hozir javob bermayapti. Birozdan keyin qayta urinib ko‘ring.'},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                if details is None:
+                    return Response({'error': 'Steam’da bunday o‘yin topilmadi.'}, status=status.HTTP_400_BAD_REQUEST)
+                tr_req, _ = TranslationRequest.objects.get_or_create(
+                    steam_app_id=app_id,
+                    defaults={'title': details['title'], 'image_url': details['imageUrl'], 'created_by': request.user},
+                )
+        else:
+            return Response({'error': 'O‘yin tanlanmagan.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if tr_req.status in (TranslationRequest.STATUS_DONE, TranslationRequest.STATUS_REJECTED):
+            return Response({'error': 'Bu o‘yin uchun donat yig‘ish yopilgan.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        order_id = generate_order_id()
+        order = Order.objects.create(
+            order_id=order_id,
+            user=request.user,
+            game=None,
+            translation_request=tr_req,
+            is_donation=True,
+            edition='donation',
+            user_email=request.user.email,
+            game_title=f"Donat: {tr_req.title}"[:255],
+            game_slug=f"steam-{tr_req.steam_app_id}"[:120],
+            amount=amount,
+            currency='UZS',
+            status='pending',
+            payment_provider='click',
+        )
+
+        return_url = f"https://subgame.uz/suggestions?donation=success&orderId={order_id}&requestId={tr_req.id}"
+        click_url = (
+            f"https://my.click.uz/services/pay?"
+            f"service_id={settings.CLICK_SERVICE_ID}&"
+            f"merchant_id={settings.CLICK_MERCHANT_ID}&"
+            f"amount={amount}&"
+            f"transaction_param={order_id}&"
+            f"return_url={urllib.parse.quote(return_url)}"
+        )
+
+        return Response({
+            'orderId': order.order_id,
+            'requestId': tr_req.id,
+            'amount': amount,
+            'clickUrl': click_url,
+            'isSandbox': False,
         })
 
 
@@ -255,7 +355,23 @@ class ClickWebhookView(views.APIView):
                     'status', 'paid_amount', 'click_trans_id', 'click_paydoc_id', 'paid_at', 'updated_at',
                 ])
 
-                if order.is_gift:
+                if order.is_donation and order.translation_request_id:
+                    tr_req = TranslationRequest.objects.select_for_update().filter(pk=order.translation_request_id).first()
+                    if tr_req:
+                        TranslationDonation.objects.get_or_create(
+                            order=order,
+                            defaults={
+                                'request': tr_req,
+                                'user': order.user,
+                                'donor_name': order.user.display_name or order.user.email.split('@')[0],
+                                'donor_email': order.user.email,
+                                'amount': int(amount),
+                                'source': TranslationDonation.SOURCE_CLICK,
+                                'note': 'Click orqali donat',
+                            }
+                        )
+                        sync_funded_status(tr_req)
+                elif order.is_gift:
                     # Create a claimable gift voucher instead of binding the license to the buyer
                     Gift.objects.get_or_create(
                         order=order,

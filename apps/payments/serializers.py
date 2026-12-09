@@ -10,13 +10,16 @@ class OrderSerializer(serializers.ModelSerializer):
     gameTitle = serializers.CharField(source='game_title', read_only=True)
     gameSlug = serializers.CharField(source='game_slug', read_only=True)
     isGift = serializers.BooleanField(source='is_gift', read_only=True)
+    isDonation = serializers.BooleanField(source='is_donation', read_only=True)
+    translationRequestId = serializers.IntegerField(source='translation_request_id', read_only=True)
     createdAt = serializers.DateTimeField(source='created_at', read_only=True)
 
     class Meta:
         model = Order
         fields = [
             'orderId', 'userId', 'userEmail', 'gameId', 'gameTitle',
-            'gameSlug', 'edition', 'isGift', 'amount', 'currency', 'status', 'createdAt'
+            'gameSlug', 'edition', 'isGift', 'isDonation', 'translationRequestId',
+            'amount', 'currency', 'status', 'createdAt'
         ]
 
 

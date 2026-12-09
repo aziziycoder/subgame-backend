@@ -14,7 +14,7 @@ class Order(models.Model):
 
     order_id = models.CharField(max_length=120, primary_key=True)  # {userId}__{gameSlug}
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='orders')
-    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='orders')
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, null=True, blank=True, related_name='orders')
     
     user_email = models.EmailField()
     game_title = models.CharField(max_length=255)
@@ -40,6 +40,16 @@ class Order(models.Model):
     is_gift = models.BooleanField(default=False)
     gift_recipient_name = models.CharField(max_length=100, blank=True, default='')
     gift_message = models.CharField(max_length=300, blank=True, default='')
+
+    # Translation request donation metadata
+    is_donation = models.BooleanField(default=False)
+    translation_request = models.ForeignKey(
+        'issues.TranslationRequest',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders',
+    )
     
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)

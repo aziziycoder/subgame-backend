@@ -8,7 +8,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.games.models import Game
 from apps.users.models import User
 
-from .models import TranslationRequest, TranslationVote
+from .models import TranslationDonation, TranslationRequest, TranslationVote
 
 SEARCH_URL = '/api/v1/issues/requests/search/'
 LIST_URL = '/api/v1/issues/requests/'
@@ -166,3 +166,67 @@ class TranslationRequestTests(APITestCase):
         self.assertEqual(self.client.patch(url, {'status': 'nope'}, format='json').status_code, 400)
         self.assertEqual(self.client.delete(url).status_code, 204)
         self.assertFalse(TranslationRequest.objects.exists())
+
+    def test_donations_goal_manual_donations_and_no_cartesian_double_counting(self):
+        item = TranslationRequest.objects.create(steam_app_id=999, title='Donate Game')
+        self.assertEqual(item.donation_goal, 100000)
+
+        # Add 2 votes AND 2 donations to ensure Subquery annotation does not multiply sums
+        TranslationVote.objects.create(request=item, user=self.alice)
+        TranslationVote.objects.create(request=item, user=self.bob)
+
+        donations_url = f'/api/v1/issues/admin/requests/{item.id}/donations/'
+        admin_req_url = f'/api/v1/issues/admin/requests/{item.id}/'
+
+        # Non-admin cannot add manual donation or change goal
+        self.client.credentials(HTTP_AUTHORIZATION=bearer(self.alice))
+        self.assertEqual(self.client.post(donations_url, {'amount': 25000}, format='json').status_code, 403)
+        self.assertEqual(self.client.patch(admin_req_url, {'donationGoal': 50000}, format='json').status_code, 403)
+
+        # Admin sets custom goal 50 000 and adds two manual donations (20 000 + 30 000)
+        self.client.credentials(HTTP_AUTHORIZATION=bearer(self.admin))
+        goal_res = self.client.patch(admin_req_url, {'donationGoal': 50000}, format='json')
+        self.assertEqual(goal_res.status_code, 200)
+        self.assertEqual(goal_res.data['donationGoal'], 50000)
+
+        first_don = self.client.post(donations_url, {
+            'amount': 20000, 'donorName': 'Homiy 1', 'note': 'Karta orqali',
+        }, format='json')
+        self.assertEqual(first_don.status_code, 201)
+        self.assertEqual(first_don.data['request']['donatedAmount'], 20000)
+        self.assertEqual(first_don.data['request']['donationPercent'], 40)
+        self.assertEqual(first_don.data['request']['status'], 'open')
+
+        second_don = self.client.post(donations_url, {'amount': 30000, 'donorName': 'Homiy 2'}, format='json')
+        self.assertEqual(second_don.status_code, 201)
+        self.assertEqual(second_don.data['request']['donatedAmount'], 50000)
+        self.assertEqual(second_don.data['request']['donationPercent'], 100)
+        self.assertTrue(second_don.data['request']['isFunded'])
+        self.assertEqual(second_don.data['request']['status'], 'accepted')
+
+        # List endpoint must report exact votes=2 and donatedAmount=50000 (not 100000!)
+        list_res = self.client.get(LIST_URL)
+        self.assertEqual(list_res.status_code, 200)
+        row = list_res.data['results'][0]
+        self.assertEqual(row['votes'], 2)
+        self.assertEqual(row['donatedAmount'], 50000)
+        self.assertEqual(row['donationGoal'], 50000)
+        self.assertEqual(row['donationPercent'], 100)
+
+        # Delete first donation -> 30000 remains (60%)
+        del_res = self.client.delete(f"/api/v1/issues/admin/donations/{first_don.data['donation']['id']}/")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.data['request']['donatedAmount'], 30000)
+        self.assertEqual(del_res.data['request']['donationPercent'], 60)
+
+    def test_unvoting_open_request_with_donation_keeps_the_request(self):
+        item = TranslationRequest.objects.create(steam_app_id=888, title='Keep Me')
+        TranslationVote.objects.create(request=item, user=self.alice)
+        TranslationDonation.objects.create(request=item, user=self.alice, amount=10000, source='manual')
+
+        self.client.credentials(HTTP_AUTHORIZATION=bearer(self.alice))
+        res = self.client.delete(f'/api/v1/issues/requests/{item.id}/vote/')
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.data['deleted'])
+        self.assertEqual(res.data['request']['donatedAmount'], 10000)
+        self.assertTrue(TranslationRequest.objects.filter(pk=item.pk).exists())
